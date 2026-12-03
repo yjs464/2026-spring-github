@@ -1,0 +1,111 @@
+name: Deploy
+
+on:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: spring-chap06
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image on GitHub runner
+        run: docker build --platform linux/amd64 -t "$IMAGE_NAME:$GITHUB_SHA" .
+
+      - name: Save image to file
+        run: docker image save -o image.tar "$IMAGE_NAME:$GITHUB_SHA"
+
+      - name: Upload image file
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: [self-hosted, Windows]
+    environment: production
+    defaults:
+      run:
+        shell: powershell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File {0}
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      CONTAINER_NAME: spring-chap06
+    steps:
+      - name: Check Docker engine
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dockerOs = docker info --format '{{.OSType}}'
+          if ($LASTEXITCODE -ne 0) { throw 'Docker is not available to the runner account.' }
+          if ($dockerOs.Trim() -ne 'linux') {
+            throw 'This Dockerfile requires a Linux Docker engine. Configure the runner to use one.'
+          }
+
+      - name: Download image file
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: Load image on the server
+        run: |
+          $ErrorActionPreference = 'Stop'
+          docker image load -i image.tar
+          if ($LASTEXITCODE -ne 0) { throw 'Could not load the Docker image.' }
+
+      - name: Replace container
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:OPENAI_API_KEY)) {
+            throw 'Set OPENAI_API_KEY in the production environment secrets.'
+          }
+
+          function Get-ContainerId {
+            $id = docker container ls -a --filter "name=^/$($env:CONTAINER_NAME)$" --format '{{.ID}}'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not list Docker containers.' }
+            return $id
+          }
+
+          function Start-Container([string]$image) {
+            $id = docker run -d --name $env:CONTAINER_NAME --restart unless-stopped -p 8080:8080 -e OPENAI_API_KEY $image
+            if ($LASTEXITCODE -ne 0) { throw "Could not start container from $image." }
+            Write-Host "Started container $id"
+          }
+
+          $previousImage = $null
+          if (Get-ContainerId) {
+            $previousImage = docker inspect --format '{{.Image}}' $env:CONTAINER_NAME
+            if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the previous container.' }
+            docker rm -f $env:CONTAINER_NAME
+            if ($LASTEXITCODE -ne 0) { throw 'Could not remove the previous container.' }
+          }
+
+          try {
+            Start-Container "${env:IMAGE_NAME}:$env:GITHUB_SHA"
+            Start-Sleep -Seconds 15
+            $running = docker inspect --format '{{.State.Running}}' $env:CONTAINER_NAME
+            if ($LASTEXITCODE -ne 0 -or $running -ne 'true') {
+              throw 'The new container is not running.'
+            }
+          } catch {
+            $deploymentError = $_
+            if (Get-ContainerId) {
+              docker logs $env:CONTAINER_NAME
+              docker rm -f $env:CONTAINER_NAME
+              if ($LASTEXITCODE -ne 0) { throw 'Could not remove the failed container.' }
+            }
+            if ($previousImage) { Start-Container $previousImage }
+            throw $deploymentError
+          }
